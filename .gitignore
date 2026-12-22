@@ -1,0 +1,20 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+
+# Local Xiaomi session state (never commit real tokens or fingerprints)
+auth.json
+otp_state.json
+device_id.txt
+config.local.json
+*.local.json
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+.venv/

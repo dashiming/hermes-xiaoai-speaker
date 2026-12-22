@@ -1,0 +1,15 @@
+[project]
+name = "hermes-xiaoai-speaker"
+version = "0.1.0"
+description = "Control Xiaomi XiaoAi (小爱) smart speakers from Hermes Agent — community plugin"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "dashiming" }]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/dashiming/hermes-xiaoai-speaker"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,41 @@
+name: xiaoai-speaker
+label: XiaoAi Speaker
+kind: standalone
+version: 0.1.0
+author: dashiming
+license: Apache-2.0
+description: >
+  Control Xiaomi XiaoAi (小爱) smart speakers from Hermes: sign in with a
+  Xiaomi account (password plus optional SMS verification code), list
+  speakers, play an audio URL, speak text with the native XiaoAi voice, stop
+  playback, and read playback status — over the same MiNA API the official
+  apps use, with no Home Assistant required.
+requires_hermes: ">=0.21.5"
+provides_tools:
+  - xiaoai_login
+  - xiaoai_devices
+  - xiaoai_play
+  - xiaoai_say
+  - xiaoai_stop
+  - xiaoai_status
+provides_hooks: []
+requires_env: []
+config_schema:
+  xiaomi_account:
+    type: secret
+    env: XIAOMI_ACCOUNT
+    label: "Xiaomi account"
+    description: "Xiaomi account (phone number or email) used to sign in to XiaoAi (小米账号)"
+    required: false
+  xiaomi_password:
+    type: secret
+    env: XIAOMI_PASSWORD
+    label: "Xiaomi password"
+    description: "Xiaomi account password, stored by Hermes as a config secret (小米账号密码)"
+    required: false
+  xiaoai_default_did:
+    type: str
+    default: ""
+    label: "Default speaker did"
+    description: "Optional default speaker device id; when unset the first online speaker is used"
+    required: false
