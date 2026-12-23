@@ -13,7 +13,11 @@ Implements the same protocol the official XiaoAi / Xiaomi Home apps speak:
 
 Pure standard library. Every HTTP request goes through :func:`http_get_post`,
 the single transport seam (connect timeout 15s, read timeout 30s, one attempt,
-no redirects beyond what the Xiaomi flow itself follows).
+no redirects beyond what the Xiaomi flow itself follows). Session cookies are
+sent ONLY to Xiaomi hosts over HTTPS: every request URL — including each redirect
+hop and every address returned inside a server response — is checked against the
+Xiaomi allowlist (:data:`XIAOMI_HOST_EXACT` / :data:`XIAOMI_HOST_SUFFIXES`)
+before anything is sent.
 """
 
 from __future__ import annotations
@@ -32,6 +36,18 @@ LOGIN_API = "https://account.xiaomi.com/pass"
 ACCOUNT_HOST = "account.xiaomi.com"
 MINA_HOST = "api2.mina.mi.com"
 SID = "micoapi"
+
+# Session cookies (serviceToken, passToken, userId, ...) may ONLY be sent to
+# Xiaomi hosts over HTTPS. XIAOMI_HOST_EXACT lists the exact hosts the ported
+# protocol code actually requests (account.xiaomi.com for login/OTP/token
+# exchange, api2.mina.mi.com for MiNA); XIAOMI_HOST_SUFFIXES adds the Xiaomi
+# Cloud families those hosts belong to. To allow a new host, add it to the
+# exact set (a single new host) or extend the suffixes (a whole family).
+XIAOMI_HOST_EXACT = frozenset({ACCOUNT_HOST, MINA_HOST})
+XIAOMI_HOST_SUFFIXES = (
+    ".xiaomi.com",   # account.xiaomi.com + Xiaomi account / cloud endpoints
+    ".mi.com",       # api2.mina.mi.com + Mi Home / Mi Account endpoints
+)
 
 # User-Agent strings used by the official Xiaomi/MiHome clients.
 MICO_UA = "MICO/AndroidApp/@SHIP.TO.2A2FE0D7@/2.4.40"
@@ -73,6 +89,55 @@ class MinaApiError(Exception):
     """A MiNA ubus / device_list call failed."""
 
 
+def is_xiaomi_url(url: str) -> bool:
+    """True only for an ``https://`` URL whose host is on the Xiaomi allowlist."""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "https":
+        return False
+    host = (parts.hostname or "").lower()
+    if not host:
+        return False
+    if host in XIAOMI_HOST_EXACT:
+        return True
+    return any(host.endswith(suffix) for suffix in XIAOMI_HOST_SUFFIXES)
+
+
+def ensure_xiaomi_url(url: str) -> None:
+    """Raise :class:`LoginError` unless ``url`` is HTTPS and on a Xiaomi host.
+
+    The guard runs before EVERY request — including each redirect hop — so a
+    session cookie is never sent to a non-Xiaomi address, not even via a
+    ``Location`` header the server returned.
+    """
+    if not is_xiaomi_url(url):
+        host = urllib.parse.urlsplit(url or "").hostname or "(none)"
+        raise LoginError(
+            f"refusing to contact non-Xiaomi host {host!r} with the session "
+            "cookie (https + Xiaomi hosts only)")
+
+
+def guard_server_url(url: str) -> str:
+    """Validate a URL that arrived in a server response (``location``,
+    ``confirmUrl``, ``notificationUrl``) against the Xiaomi allowlist.
+
+    Protocol responses may hand back relative paths (``/confirm?confirmUrl=...``)
+    or absolute URLs. Relative paths are resolved against the protocol's account
+    host; everything else must already be HTTPS + Xiaomi or it is refused here —
+    before the value is ever passed to a request, so a compromised response can
+    never point a cookie-bearing request at a non-Xiaomi address.
+    """
+    url = str(url or "").strip()
+    if not url:
+        raise LoginError("Xiaomi response contained no URL to continue to")
+    if not url.startswith(("http://", "https://")):
+        url = f"https://{ACCOUNT_HOST}/" + url.lstrip("/")
+    ensure_xiaomi_url(url)
+    return url
+
+
 def _md5_upper(value: str) -> str:
     return hashlib.md5(value.encode()).hexdigest().upper()
 
@@ -100,6 +165,31 @@ def parse_pass_response(raw) -> dict:
         return {}
 
 
+class _XiaomiRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that re-checks EVERY hop against the Xiaomi allowlist.
+
+    urllib's default handler copies the ``Cookie`` header to the redirect target
+    before validating anything, so an off-allowlist ``Location`` would leak the
+    session cookie. This handler is the single choke point for every hop:
+    ``newurl`` must be HTTPS + Xiaomi, otherwise a :class:`LoginError` is raised
+    and no request is sent to the off-allowlist address.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_xiaomi_url(newurl):
+            # Refuse the hop: close the redirect response, then raise. The
+            # cookie set on ``req`` is never sent to ``newurl``.
+            try:
+                fp.close()
+            except Exception:
+                pass
+            host = urllib.parse.urlsplit(newurl or "").hostname or "(none)"
+            raise LoginError(
+                f"refusing to follow a redirect to non-Xiaomi host {host!r} "
+                "with the session cookie (https + Xiaomi hosts only)")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def http_get_post(url: str, data: bytes | None = None, headers: dict | None = None,
                   cookie: dict | None = None, timeout: int = READ_TIMEOUT):
     """The single HTTP transport seam. Returns ``(status, headers, body, set_cookie_list)``.
@@ -107,19 +197,27 @@ def http_get_post(url: str, data: bytes | None = None, headers: dict | None = No
     ``set_cookie_list`` is a LIST of raw Set-Cookie header strings (a dict would
     silently drop cookies that arrive in multiple headers). One attempt only —
     the callers decide about retries.
+
+    The request URL is checked against the Xiaomi allowlist before anything is
+    sent, and every redirect hop is re-checked (:class:`_XiaomiRedirectHandler`),
+    so session cookies never leave Xiaomi hosts.
     """
+    ensure_xiaomi_url(url)
     hdrs = dict(headers or {})
     if cookie:
         hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookie.items())
     req = urllib.request.Request(url, data=data, headers=hdrs,
                                  method="POST" if data else "GET")
+    opener = urllib.request.build_opener(_XiaomiRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return (resp.status, dict(resp.headers), resp.read(),
                     list(resp.headers.get_all("Set-Cookie") or []))
     except urllib.error.HTTPError as exc:
         return (exc.code, dict(exc.headers), exc.read(),
                 list(exc.headers.get_all("Set-Cookie") or []))
+    except LoginError:
+        raise
     except (urllib.error.URLError, OSError) as exc:
         raise LoginError(f"network error contacting Xiaomi: {exc}") from exc
 
@@ -144,6 +242,7 @@ def _extract_service_token(set_cookie_list) -> str | None:
 
 def _get_service_token(location: str, ssecurity: str, nonce, cookie: dict) -> str | None:
     """GET ``location`` (with clientSign) to obtain a serviceToken; fall back to a bare GET."""
+    location = guard_server_url(location)
     headers = {"User-Agent": MIHOME_APP_UA}
     if ssecurity and nonce:
         sep = "&" if "?" in location else "?"
@@ -268,8 +367,7 @@ def prepare_otp(notification_url: str, user_id: str, device_id: str) -> dict:
     ``method``, ``user_id``, ``device_id``, ``created_ts``). Never waits for the
     code: :func:`finish_otp` runs in a later call.
     """
-    if not notification_url.startswith("http"):
-        notification_url = f"https://{ACCOUNT_HOST}" + notification_url
+    notification_url = guard_server_url(notification_url)
     cookies = {"deviceId": device_id}
     headers = {"User-Agent": OTP_UA}
 
@@ -351,8 +449,7 @@ def finish_otp(session: dict, code: str) -> dict:
     if not location:
         raise LoginError("The XiaoAi SMS code is wrong or expired — call xiaoai_login "
                          "again to get a fresh code (codes are valid for 5 minutes)")
-    if not location.startswith("http"):
-        location = f"https://{ACCOUNT_HOST}" + location
+    location = guard_server_url(location)
 
     _status, _headers, _body, set_cookies = http_get_post(
         location, headers=headers, cookie=cookies)
@@ -360,8 +457,9 @@ def finish_otp(session: dict, code: str) -> dict:
 
     confirm_query = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
     if confirm_query.get("confirmUrl"):
+        confirm_url = guard_server_url(confirm_query["confirmUrl"][0])
         _status, _headers, _body, set_cookies = http_get_post(
-            confirm_query["confirmUrl"][0], headers=headers, cookie=cookies)
+            confirm_url, headers=headers, cookie=cookies)
         _absorb_set_cookies(set_cookies, cookies)
 
     lc = {"sdkVersion": "3.9", "deviceId": device_id}
