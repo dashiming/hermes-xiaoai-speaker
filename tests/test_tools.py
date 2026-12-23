@@ -103,6 +103,38 @@ def test_register_six_tools_with_gate(plugin_module):
             assert entry["check_fn"] is not None
 
 
+def test_every_schema_uses_parameters_not_input_schema(plugin_module):
+    """Hermes reads ONLY ``schema["parameters"]`` — an ``input_schema`` key would
+    make the model never see the tool's options (the review's fix 2)."""
+    ctx = RecordingContext()
+    plugin_module.register(ctx)
+    assert len(ctx.registered) == 6
+    for entry in ctx.registered:
+        schema = entry["schema"]
+        assert "parameters" in schema, f"{entry['name']} has no 'parameters'"
+        assert "input_schema" not in schema, f"{entry['name']} still has 'input_schema'"
+        params = schema["parameters"]
+        assert params.get("type") == "object"
+        assert isinstance(params.get("properties"), dict)
+        assert isinstance(params.get("required"), list)
+
+
+def test_tool_definitions_expose_parameters_to_the_model():
+    """The registered schemas must carry the real option names (url, text, did,
+    sms_code) under ``parameters`` — nothing hidden behind a legacy key."""
+    expected = {
+        "xiaoai_login": {"sms_code"},
+        "xiaoai_devices": set(),
+        "xiaoai_play": {"url", "did", "title"},
+        "xiaoai_say": {"text", "did"},
+        "xiaoai_stop": {"did"},
+        "xiaoai_status": {"did"},
+    }
+    for schema, _handler in tools.TOOLS:
+        name = schema["name"]
+        assert set(schema["parameters"]["properties"]) == expected[name], name
+
+
 # -- gating ------------------------------------------------------------------------
 
 def test_check_fn_false_when_logged_out(store):

@@ -53,14 +53,24 @@ def _secret(name: str) -> str:
         return ""
 
 
+class DataDirUnavailable(Exception):
+    """The plugin data directory is not available — refusing to store tokens elsewhere."""
+
+
 def _data_dir() -> Any:
-    """Plugin data dir via the public API; a temp dir keeps capability probes offline."""
+    """Plugin data dir via the public API.
+
+    When the data dir is unavailable the plugin must NOT fall back to a
+    temporary folder: session tokens written there would vanish on restart and
+    leak the wrong lifetime expectations. Callers catch :class:`DataDirUnavailable`
+    and surface a clean error instead.
+    """
     try:
         from plugins.plugin_storage import plugin_data_dir
         return plugin_data_dir("xiaoai-speaker")
-    except Exception:
-        import tempfile
-        return tempfile.mkdtemp(prefix="xiaoai-speaker-probe-")
+    except Exception as exc:
+        raise DataDirUnavailable(
+            f"plugin data directory unavailable: {exc}") from exc
 
 
 def _store() -> TokenStore:
@@ -69,18 +79,38 @@ def _store() -> TokenStore:
 
 # -- session state (module-level; in-memory only, no disk beyond TokenStore) ----
 
-_session: dict = {"account": None, "retried": False}
+_session: dict = {"account": None, "retried": False, "refresh_exhausted": False}
 _device_cache: dict = {"devices": None, "fetched_at": 0.0}
 
 
 def _set_session(account: Optional[dict]) -> None:
     _session["account"] = account
     _session["retried"] = False
+    _session["refresh_exhausted"] = False
     if account is None:
         _device_cache["devices"] = None
 
 
+def _mark_refresh_exhausted() -> None:
+    """Record that the cached passToken can no longer buy a fresh serviceToken.
+
+    The session is presumed dead from here on: the gate drops the gated tools
+    (``_is_logged_in`` returns False) and every handler skips the silent
+    refresh, so ``xiaoai_login`` — which stays ungated — is where the recovery
+    chain runs again. The stored auth is kept untouched.
+    """
+    _session["retried"] = True
+    _session["refresh_exhausted"] = True
+    _device_cache["devices"] = None
+
+
 def _active_account() -> Optional[dict]:
+    """The cached session account, when one exists.
+
+    Memory first, then the data dir. Note this answers only "do we have a
+    session?" — whether it is still accepted is what the recovery chain and
+    the refresh-exhausted flag are for.
+    """
     if _session["account"]:
         return _session["account"]
     auth = _store().load_auth()
@@ -91,10 +121,23 @@ def _active_account() -> Optional[dict]:
 
 
 def _is_logged_in() -> bool:
-    """check_fn body: True when a session exists or silent refresh can produce one."""
-    if _active_account():
-        return True
-    auth = _store().load_auth()
+    """check_fn body: True when a session exists that Xiaomi is expected to accept.
+
+    Once the silent refresh has failed for the current session (``refresh_
+    exhausted``) the session is presumed dead: the gate drops the gated tools
+    so the model calls ``xiaoai_login``, which then runs the recovery chain
+    (silent refresh once → password login). A session is never reported
+    logged-in after its refresh has been exhausted — that false "already
+    logged in" state is what used to make ``xiaoai_login`` skip recovery.
+    """
+    if _session.get("refresh_exhausted"):
+        return False
+    try:
+        if _active_account():
+            return True
+        auth = _store().load_auth()
+    except DataDirUnavailable:
+        return False
     return bool((auth.get("pass") or {}).get("passToken"))
 
 
@@ -107,11 +150,28 @@ def tool_ok(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _storage_error(exc: Exception) -> str:
+    """Clean error when the plugin data dir is unavailable.
+
+    Tokens are NEVER written to a temporary folder: they would silently vanish
+    on restart and misreport session lifetime. Fix the storage, then retry.
+    """
+    return tool_error(
+        "XiaoAi plugin data directory is unavailable — session tokens are not "
+        f"written to a temporary folder ({exc}). Restore the plugin data dir "
+        "and call xiaoai_login again")
+
+
 # -- account plumbing -----------------------------------------------------------
 
 
 def _try_silent_refresh() -> Optional[dict]:
-    """Silent refresh with at most one attempt; returns the new account or None."""
+    """Silent refresh with at most one attempt; returns the new account or None.
+
+    On success the session is stored and every per-session flag (including
+    ``refresh_exhausted``) is cleared, so a recovered session behaves like a
+    fresh one.
+    """
     auth = _store().load_auth()
     if not (auth.get("pass") or {}).get("passToken"):
         return None
@@ -125,7 +185,14 @@ def _try_silent_refresh() -> Optional[dict]:
 
 
 def _ensure_account() -> Optional[dict]:
-    """Active account, refreshing silently once when the token is stale."""
+    """Active account, refreshing silently once when the token is stale.
+
+    The refresh is attempted at most once per rejection: once the refresh has
+    failed (``refresh_exhausted``), handlers surface the error instead of
+    hammering the refresh — ``xiaoai_login`` is where recovery runs again.
+    """
+    if _session.get("refresh_exhausted"):
+        return _active_account()
     account = _active_account()
     if account:
         return account
@@ -136,22 +203,95 @@ def _ensure_account() -> Optional[dict]:
 
 
 def _run_with_refresh(operation: Callable[[dict], Any]) -> Any:
-    """Run ``operation(account)``; on a Mina API failure retry once after silent refresh."""
+    """Run ``operation(account)``; on a rejected session refresh once and retry.
+
+    An expired session surfaces as a ``LoginError`` (client-side) or as a
+    ``MinaApiError`` (MiNA returning a non-zero code / an empty body — what an
+    expired ``serviceToken`` looks like). Both retry once after a silent token
+    refresh; when the refresh fails the flag is set so no further handler tries
+    it, and the next ``xiaoai_login`` call runs the full recovery chain
+    (refresh once → password login). A ``LookupError`` (unknown did) is not a
+    session problem and is re-raised untouched.
+    """
     account = _ensure_account()
     if not account:
         raise LoginError(NOT_LOGGED_IN_ERROR)
     try:
         return operation(account)
-    except (MinaApiError, LookupError):
+    except LookupError:
         raise
-    except Exception:
-        if _session["retried"]:
+    except (MinaApiError, LoginError):
+        if _session["retried"] or _session.get("refresh_exhausted"):
             raise
         _session["retried"] = True
         refreshed = _try_silent_refresh()
         if not refreshed:
+            _mark_refresh_exhausted()
             raise
         return operation(refreshed)
+
+
+def _password_login() -> tuple[Optional[dict], Optional[str]]:
+    """Full password login via the configured secrets.
+
+    Returns ``(account, None)`` on success, or ``(None, outcome)`` where
+    ``outcome`` is the tool JSON envelope to return to the model — an error,
+    or the ``sms_code_sent`` status when the security check dispatched a code
+    (the caller comes back with ``sms_code``).
+    """
+    user = _secret("XIAOMI_ACCOUNT")
+    password = _secret("XIAOMI_PASSWORD")
+    if not user or not password:
+        return None, tool_error(NOT_LOGGED_IN_ERROR)
+    store = _store()
+    try:
+        account = login_with_password(user, user, password,
+                                      pass_cache=store.load_auth(),
+                                      device_id=store.ensure_device_id(),
+                                      on_otp_prepare=store.save_otp)
+    except OtpRequired:
+        pending = store.load_otp()
+        if not pending:
+            return None, tool_error(
+                "XiaoAi sent an SMS verification code but the pending session was lost — "
+                "call xiaoai_login again")
+        return None, tool_ok({
+            "status": "sms_code_sent",
+            "via": pending.get("method", "Phone").lower(),
+            "hint": "call xiaoai_login again with sms_code within 5 minutes",
+        })
+    except RateLimited as exc:
+        return None, tool_error(str(exc))
+    except LoginError as exc:
+        return None, tool_error(str(exc))
+    store.save_auth(account)
+    _set_session(account)
+    return account, None
+
+
+def _recover_session() -> tuple[Optional[dict], Optional[str]]:
+    """Recover from a rejected/expired session: refresh the token ONCE, then password login.
+
+    This is the exact order the review asked for: the session was rejected →
+    try the silent refresh once → refresh fails → password login. The refresh
+    runs EXACTLY once per recovery: when ``_try_silent_refresh`` fails the
+    ``refresh_exhausted`` flag is set before falling through to the password
+    login, so neither this chain nor any handler will attempt the refresh
+    again until a successful login clears it (via :func:`_set_session`).
+
+    Returns ``(account, via)`` when a fresh session exists (``via`` is
+    ``"silent_refresh"`` or ``"password"``), or ``(None, outcome)`` where
+    ``outcome`` is the tool JSON envelope to return — an error, or the
+    ``sms_code_sent`` status from the password login's security check.
+    """
+    refreshed = _try_silent_refresh()
+    if refreshed:
+        return refreshed, "silent_refresh"
+    _mark_refresh_exhausted()  # the refresh is spent; don't try it again per-call
+    account, outcome = _password_login()
+    if account:
+        return account, "password"
+    return None, outcome
 
 
 # -- device resolution -----------------------------------------------------------
@@ -218,9 +358,15 @@ def _mina_for(account: dict, did: str) -> MinaClient:
 
 
 def _handle_login(args: dict, **kwargs) -> str:
+    try:
+        return _handle_login_inner(args)
+    except DataDirUnavailable as exc:
+        return _storage_error(exc)
+
+
+def _handle_login_inner(args: dict, **kwargs) -> str:
     store = _store()
     sms_code = str(args.get("sms_code") or "").strip()
-    device_id = store.ensure_device_id()
 
     if sms_code:
         session = store.load_otp()
@@ -239,47 +385,19 @@ def _handle_login(args: dict, **kwargs) -> str:
         return tool_ok({"status": "logged_in",
                         "hint": "XiaoAi speaker controls are now available"})
 
-    # Fast path: already logged in.
-    if _active_account():
+    # Fast path: already logged in with a session Xiaomi has not rejected.
+    # A cached session whose silent refresh was already spent (``refresh_
+    # exhausted``) is one Xiaomi rejected — never report it as usable.
+    if _active_account() and not _session.get("refresh_exhausted"):
         return tool_ok({"status": "already_logged_in"})
 
-    # Silent refresh first — the normal daily path.
-    account = _try_silent_refresh()
+    # Session expired or was rejected: try the silent refresh ONCE, then fall
+    # back to the password login. Never report "already logged in" for a
+    # session Xiaomi will not accept.
+    account, outcome = _recover_session()
     if account:
-        return tool_ok({"status": "logged_in", "via": "silent_refresh"})
-
-    user = _secret("XIAOMI_ACCOUNT")
-    password = _secret("XIAOMI_PASSWORD")
-    if not user or not password:
-        return tool_error(NOT_LOGGED_IN_ERROR)
-
-    try:
-        account = login_with_password(user, user, password,
-                                      pass_cache=store.load_auth(),
-                                      device_id=device_id,
-                                      on_otp_prepare=store.save_otp)
-    except OtpRequired:
-        # Xiaomi sent the SMS code during the security check. The session was
-        # persisted inside login_with_password's OTP prepare step; surface the
-        # next step instead of blocking.
-        pending = store.load_otp()
-        if not pending:
-            return tool_error(
-                "XiaoAi sent an SMS verification code but the pending session was lost — "
-                "call xiaoai_login again")
-        return tool_ok({
-            "status": "sms_code_sent",
-            "via": pending.get("method", "Phone").lower(),
-            "hint": "call xiaoai_login again with sms_code within 5 minutes",
-        })
-    except RateLimited as exc:
-        return tool_error(str(exc))
-    except LoginError as exc:
-        return tool_error(str(exc))
-
-    store.save_auth(account)
-    _set_session(account)
-    return tool_ok({"status": "logged_in", "via": "password"})
+        return tool_ok({"status": "logged_in", "via": outcome})
+    return outcome
 
 
 def _handle_devices(args: dict, **kwargs) -> str:
@@ -297,6 +415,8 @@ def _handle_devices(args: dict, **kwargs) -> str:
         public = [{k: v for k, v in d.items() if not k.startswith("_")}
                   for d in devices]
         return tool_ok({"devices": public})
+    except DataDirUnavailable as exc:
+        return _storage_error(exc)
     except (LoginError, MinaApiError, LookupError) as exc:
         return tool_error(str(exc))
     except Exception as exc:
@@ -340,6 +460,8 @@ def _handle_play(args: dict, **kwargs) -> str:
 
         result = _run_with_refresh(op)
         return tool_ok(result)
+    except DataDirUnavailable as exc:
+        return _storage_error(exc)
     except (LoginError, MinaApiError, LookupError) as exc:
         return tool_error(str(exc))
     except Exception as exc:
@@ -368,6 +490,8 @@ def _handle_say(args: dict, **kwargs) -> str:
 
         result = _run_with_refresh(op)
         return tool_ok(result)
+    except DataDirUnavailable as exc:
+        return _storage_error(exc)
     except (LoginError, MinaApiError, LookupError) as exc:
         return tool_error(str(exc))
     except Exception as exc:
@@ -389,6 +513,8 @@ def _handle_stop(args: dict, **kwargs) -> str:
 
         result = _run_with_refresh(op)
         return tool_ok(result)
+    except DataDirUnavailable as exc:
+        return _storage_error(exc)
     except (LoginError, MinaApiError, LookupError) as exc:
         return tool_error(str(exc))
     except Exception as exc:
@@ -411,6 +537,8 @@ def _handle_status(args: dict, **kwargs) -> str:
 
         result = _run_with_refresh(op)
         return tool_ok(result)
+    except DataDirUnavailable as exc:
+        return _storage_error(exc)
     except (LoginError, MinaApiError, LookupError) as exc:
         return tool_error(str(exc))
     except Exception as exc:
@@ -433,7 +561,7 @@ XIAOAI_LOGIN_SCHEMA: Dict[str, Any] = {
         "refresh first. If Xiaomi triggers an SMS security check, a code is "
         "sent to the bound phone — call this tool again with sms_code within "
         "5 minutes (codes are never blocked on)."),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {
             "sms_code": {
@@ -451,7 +579,7 @@ XIAOAI_DEVICES_SCHEMA: Dict[str, Any] = {
     "description": (
         "List the XiaoAi speakers on the Xiaomi account (列出小爱音箱). "
         "Speaker-type devices only; each entry has did, name, online."),
-    "input_schema": {"type": "object", "properties": {}, "required": []},
+    "parameters": {"type": "object", "properties": {}, "required": []},
 }
 
 XIAOAI_PLAY_SCHEMA: Dict[str, Any] = {
@@ -461,7 +589,7 @@ XIAOAI_PLAY_SCHEMA: Dict[str, Any] = {
         "fetched by the SPEAKER device, not this machine — it must be "
         "directly reachable by the speaker (HTTP 200, no redirect chains). "
         "http/https only."),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {
             "url": {"type": "string",
@@ -479,7 +607,7 @@ XIAOAI_SAY_SCHEMA: Dict[str, Any] = {
     "description": (
         "Speak text on a XiaoAi speaker with the native XiaoAi voice (小爱TTS播报). "
         "Note: TTS playback is NOT visible via xiaoai_status. Max 1000 characters."),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {
             "text": {"type": "string",
@@ -495,7 +623,7 @@ XIAOAI_STOP_SCHEMA: Dict[str, Any] = {
     "description": (
         "Stop playback on a XiaoAi speaker (停止播放). Stop is the reliable "
         "method — pause behaviour is model-dependent and has no dedicated tool."),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {"did": DID_PROPERTY},
         "required": [],
@@ -507,7 +635,7 @@ XIAOAI_STATUS_SCHEMA: Dict[str, Any] = {
     "description": (
         "Read the playback status of a XiaoAi speaker (查询播放状态): "
         "status (idle/playing/paused/stopped), loop_type, volume."),
-    "input_schema": {
+    "parameters": {
         "type": "object",
         "properties": {"did": DID_PROPERTY},
         "required": [],
