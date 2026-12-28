@@ -93,6 +93,15 @@ The `did` parameter on `xiaoai_devices`–`xiaoai_status` is optional and resolv
 - **SMS OTP:** login may trigger an SMS verification code (valid for 5 minutes); resends are rate-limited by Xiaomi.
 - **No telemetry, no background processes, no self-update, no bundled audio sources** — playback is limited to user-supplied URLs.
 
+## Permissions, capability model, audit & reliability
+
+- **Capability / permission model** (plugin-internal; no Hermes host capabilities are requested — only public `ctx.register_tool` + `ctx.register_hook`): every tool belongs to a scope — `read` (`xiaoai_devices`, `xiaoai_status`), `auth` (`xiaoai_login`), `control` (`xiaoai_play`, `xiaoai_say`, `xiaoai_stop`). `xiaoai_permissions` (default `read,auth,control`) is the comma-separated grant list; set it to `read` for an observe-only setup. Unknown scopes fail closed.
+- **Fine-grained authorization:** `xiaoai_allowed_dids` optionally restricts every operation (device listing, explicit/default/auto did resolution, and the approval hook) to a comma-separated speaker did allowlist.
+- **Sensitive operation approval:** `xiaoai_login`, `xiaoai_play`, `xiaoai_say` and `xiaoai_stop` are escalated to Hermes' approval gate by a `pre_tool_call` hook. The approval prompt shows the exact target and content (speaker did / login account action, the audio URL or the text to be spoken); the returned `rule_key` is scoped to that exact action — `xiaoai_say:<did>:<sha256(text)>`, `xiaoai_play:<did>:<sha256(url)>`, `xiaoai_stop:<did>`, `xiaoai_login:<sha256(account)>` — so a remembered Session/Always approval never covers a different text, URL, speaker or account. Invalid calls (bad URL, empty/too-long text, non-allowlisted speaker, disabled scope) are blocked before any prompt; read-only tools are not gated.
+- **Tool-call idempotency:** the mutating tools accept an optional `idempotency_key` (≤128 chars). Repeating the same call with the same key and identical arguments within 10 minutes returns the original result (`idempotent_replay: true`) without touching the speaker — and the approval hook skips re-prompting for that replay. Errors are never cached; reusing a key for different arguments is refused.
+- **Timeout & failure recovery:** `xiaoai_timeout_seconds` (5–120 s, default 30) sets the HTTP timeout for every Xiaomi request; auth failures still get at most one silent-refresh retry and everything else fails cleanly with a categorized error.
+- **Execution audit:** when `xiaoai_audit_log` is enabled (default), every tool call and approval decision appends a JSONL record to `audit.jsonl` in the plugin data dir (0600, rotated at 1 MB): tool, action class, target did, outcome, duration, and only *hashes* of spoken text / audio URLs / idempotency keys — tokens, passwords, SMS codes and raw text never enter the log.
+
 ## 中文简介
 
 这是一个 Hermes 社区插件，用于控制小米小爱音箱（无需 Home Assistant）。支持：小米账号登录（密码 + 短信验证码）、列出音箱、播放音频 URL、小爱原生语音播报（TTS）、停止播放、查询播放状态。
@@ -103,7 +112,17 @@ The `did` parameter on `xiaoai_devices`–`xiaoai_status` is optional and resolv
 - 登录可能触发短信验证码（5 分钟有效），重复发送受小米频率限制。
 - TTS 播报不会出现在 `xiaoai_status` 状态回读中；暂停行为因机型而异，请使用停止。
 
+### 权限、审计与可靠性
+
+- **能力权限模型**：不向 Hermes 申请任何宿主 capability（只用公开的 `ctx.register_tool` / `ctx.register_hook`）。每个工具归属一个 scope：`read`（`xiaoai_devices`、`xiaoai_status`）、`auth`（`xiaoai_login`）、`control`（`xiaoai_play` / `xiaoai_say` / `xiaoai_stop`）；`xiaoai_permissions` 默认 `read,auth,control`，设为 `read` 即只读模式；未知 scope 直接拒绝。
+- **细粒度授权**：`xiaoai_allowed_dids` 可把设备列表、显式/默认/自动 did 解析、审批 hook 全部限制在音箱 did 白名单内。
+- **敏感操作审批**：`xiaoai_login`、`xiaoai_play`、`xiaoai_say`、`xiaoai_stop` 通过 `pre_tool_call` hook 升级到 Hermes 审批门控；提示里显示精确目标与内容（音箱 did、音频 URL 或要播报的文字），`rule_key` 精确到该次动作（`xiaoai_say:<did>:<sha256(text)>` / `xiaoai_play:<did>:<sha256(url)>` / `xiaoai_stop:<did>` / `xiaoai_login:<sha256(account)>`），「始终允许」不会覆盖不同文字/URL/音箱/账号；非法调用（错误 URL、空/过长文本、白名单外音箱、未授权 scope）在审批前 block；只读工具不询问。
+- **工具调用幂等性**：会改变状态的工具支持可选 `idempotency_key`（≤128 字符）；同 key 同参数 10 分钟内重复调用直接返回原结果（`idempotent_replay: true`）而不再操作音箱，审批 hook 对缓存重放也不再询问；错误结果不缓存，同 key 换参数被拒绝。
+- **超时与失败恢复**：`xiaoai_timeout_seconds`（5–120 秒，默认 30）控制所有小米 HTTP 请求超时；鉴权失败仍最多一次静默刷新重试，其余错误按类别干净返回。
+- **执行审计**：`xiaoai_audit_log` 默认开启，每次工具调用与审批决定以 JSONL 追加到插件数据目录 `audit.jsonl`（0600，1MB 轮转）：工具、动作类别、目标 did、结果、耗时，以及播报文本/URL/idempotency key 的**哈希**——token、密码、短信验证码与原始文本永不入日志。
+
 ## Project files
 
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 - [SECURITY.md](SECURITY.md) — how to report a vulnerability privately.
+- [RELEASING.md](RELEASING.md) — release checklist and the official catalog pin decision rule.

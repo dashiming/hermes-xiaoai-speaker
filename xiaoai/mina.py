@@ -46,9 +46,10 @@ MINA_AUTH_CODES = frozenset({-1})
 class MinaClient:
     """One MiNA session bound to an account and a selected speaker device."""
 
-    def __init__(self, account: dict, device: dict):
+    def __init__(self, account: dict, device: dict, timeout: int | None = None):
         self.account = account
         self.device = device
+        self.timeout = timeout
 
     # -- plumbing ----------------------------------------------------------
 
@@ -73,14 +74,15 @@ class MinaClient:
                    + urllib.parse.urlencode(
                        {k: ("" if v is None else str(v)) for k, v in data.items()}))
             status, _headers, body, _set_cookies = http_get_post(
-                url, headers={"User-Agent": MICO_UA}, cookie=self._cookies())
+                url, headers={"User-Agent": MICO_UA}, cookie=self._cookies(),
+                timeout=self.timeout)
         else:
             url = f"https://{MINA_HOST}{path}"
             status, _headers, body, _set_cookies = http_get_post(
                 url, data=_form(data), headers={
                     "Content-Type": "application/x-www-form-urlencoded",
                     "User-Agent": MICO_UA,
-                }, cookie=self._cookies())
+                }, cookie=self._cookies(), timeout=self.timeout)
         if status in (401, 403):
             raise MinaAuthError(
                 f"MiNA {path} rejected the session: HTTP {status} "
@@ -110,7 +112,8 @@ class MinaClient:
         return res.get("data")
 
     @classmethod
-    def for_device(cls, account: dict, devices: list[dict], did: str) -> "MinaClient":
+    def for_device(cls, account: dict, devices: list[dict], did: str,
+                   timeout: int | None = None) -> "MinaClient":
         """Bind to the device whose deviceID/name/alias matches ``did``.
 
         Accepts either raw ``device_list`` entries or entries normalized by
@@ -133,7 +136,7 @@ class MinaClient:
         device = dict(raw)
         if not device.get("deviceId"):
             device["deviceId"] = device.get("deviceID")
-        return cls(account, device)
+        return cls(account, device, timeout=timeout)
 
     # -- device list ---------------------------------------------------------
 

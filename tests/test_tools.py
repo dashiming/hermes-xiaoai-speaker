@@ -76,12 +76,16 @@ def mina_http(monkeypatch):
 class RecordingContext:
     def __init__(self):
         self.registered = []
+        self.hooks = []
         self.settings = {}
 
     def register_tool(self, name, toolset=None, schema=None, handler=None,
                       check_fn=None, emoji=None):
         self.registered.append({"name": name, "toolset": toolset, "schema": schema,
                                 "handler": handler, "check_fn": check_fn})
+
+    def register_hook(self, hook_name, callback, **kwargs):
+        self.hooks.append((hook_name, callback))
 
     def get_config(self, key, default=""):
         return self.settings.get(key, default)
@@ -123,11 +127,11 @@ def test_tool_definitions_expose_parameters_to_the_model():
     """The registered schemas must carry the real option names (url, text, did,
     sms_code) under ``parameters`` — nothing hidden behind a legacy key."""
     expected = {
-        "xiaoai_login": {"sms_code"},
+        "xiaoai_login": {"sms_code", "idempotency_key"},
         "xiaoai_devices": set(),
-        "xiaoai_play": {"url", "did", "title"},
-        "xiaoai_say": {"text", "did"},
-        "xiaoai_stop": {"did"},
+        "xiaoai_play": {"url", "did", "title", "idempotency_key"},
+        "xiaoai_say": {"text", "did", "idempotency_key"},
+        "xiaoai_stop": {"did", "idempotency_key"},
         "xiaoai_status": {"did"},
     }
     for schema, _handler in tools.TOOLS:

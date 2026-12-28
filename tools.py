@@ -19,6 +19,7 @@ import json
 import time
 from typing import Any, Callable, Dict, Optional
 
+from .xiaoai.audit import AuditLog, fingerprint as _fingerprint, sha256_hex
 from .xiaoai.client import (
     LoginError,
     MinaApiError,
@@ -27,9 +28,24 @@ from .xiaoai.client import (
     RateLimited,
     finish_otp,
     login_with_password,
+    set_http_timeout,
     silent_refresh,
 )
+from .xiaoai.idempotency import (
+    IdempotencyConflict,
+    IdempotencyError,
+    IdempotencyStore,
+    fingerprint as _request_fingerprint,
+    normalize_key as _normalize_idempotency_key,
+)
 from .xiaoai.mina import MinaClient, speaker_devices
+from .xiaoai.permissions import (
+    PermissionDenied,
+    filter_allowed_devices,
+    parse_allowlist,
+    require_allowed_did,
+    require_permission,
+)
 from .xiaoai.storage import TokenStore
 
 TOOLSET = "xiaoai"
@@ -334,6 +350,43 @@ def set_settings_provider(provider: Optional[Callable[[str], Any]]) -> None:
     _settings_provider = provider
 
 
+def _plugin_bool(key: str, default: bool) -> bool:
+    raw = _plugin_setting(key)
+    if raw == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _timeout_seconds() -> int:
+    """Configured HTTP timeout (clamped 5–120 s, default 30 s)."""
+    raw = _plugin_setting("xiaoai_timeout_seconds")
+    try:
+        value = int(float(raw)) if raw else 30
+    except ValueError:
+        value = 30
+    return max(5, min(120, value))
+
+
+def _permissions_setting() -> str:
+    return _plugin_setting("xiaoai_permissions")
+
+
+def _allowed_dids_setting() -> str:
+    return _plugin_setting("xiaoai_allowed_dids")
+
+
+def _audit_enabled() -> bool:
+    return _plugin_bool("xiaoai_audit_log", True)
+
+
+def _audit() -> AuditLog:
+    return AuditLog(_data_dir())
+
+
+def _idem() -> IdempotencyStore:
+    return IdempotencyStore(_data_dir())
+
+
 class NoSpeakersError(LookupError):
     """A VALID device list exists but has no online XiaoAi speaker.
 
@@ -361,15 +414,27 @@ def _device_list(account: dict) -> list[dict]:
 
 
 def resolve_did(account: dict, did: Optional[str]) -> str:
-    """explicit did → config ``xiaoai_default_did`` → first online speaker."""
+    """explicit did → config ``xiaoai_default_did`` → first online speaker.
+
+    The configured ``xiaoai_allowed_dids`` allowlist is enforced on every
+    path (explicit, default and auto selection).
+    """
+    allowlist = _allowed_dids_setting()
     if did and str(did).strip():
-        return str(did).strip()
+        target = str(did).strip()
+        require_allowed_did(target, allowlist)
+        return target
     configured = _default_did()
     if configured:
+        require_allowed_did(configured, allowlist)
         return configured
     devices = _device_list(account)
-    online = [d for d in devices if d.get("online")]
+    permitted = filter_allowed_devices(devices, allowlist)
+    online = [d for d in permitted if d.get("online")]
     if not online:
+        if parse_allowlist(allowlist):
+            raise NoSpeakersError(
+                "no online XiaoAi speaker within xiaoai_allowed_dids — check xiaoai_devices")
         raise NoSpeakersError(
             "no online XiaoAi speakers found — check xiaoai_devices")
     return str(online[0]["did"])
@@ -377,7 +442,7 @@ def resolve_did(account: dict, did: Optional[str]) -> str:
 
 def _mina_for(account: dict, did: str) -> MinaClient:
     devices = _device_list(account)
-    return MinaClient.for_device(account, devices, did)
+    return MinaClient.for_device(account, devices, did, timeout=_timeout_seconds())
 
 
 # -- handlers -------------------------------------------------------------------
@@ -385,7 +450,10 @@ def _mina_for(account: dict, did: str) -> MinaClient:
 
 def _handle_login(args: dict, **kwargs) -> str:
     try:
+        require_permission("xiaoai_login", _permissions_setting())
         return _handle_login_inner(args)
+    except PermissionDenied as exc:
+        return tool_error(str(exc))
     except DataDirUnavailable as exc:
         return _storage_error(exc)
 
@@ -428,6 +496,7 @@ def _handle_login_inner(args: dict, **kwargs) -> str:
 
 def _handle_devices(args: dict, **kwargs) -> str:
     try:
+        require_permission("xiaoai_devices", _permissions_setting())
         account = _ensure_account()
         if not account:
             return tool_error(NOT_LOGGED_IN_ERROR)
@@ -437,13 +506,19 @@ def _handle_devices(args: dict, **kwargs) -> str:
             return _device_list(acct)
 
         devices = _run_with_refresh(op)
+        allowlist = _allowed_dids_setting()
+        if allowlist:
+            devices = filter_allowed_devices(devices, allowlist)
         # Strip the internal ``_raw`` mirror before handing the list to the model.
         public = [{k: v for k, v in d.items() if not k.startswith("_")}
                   for d in devices]
-        return tool_ok({"devices": public})
+        payload: Dict[str, Any] = {"devices": public}
+        if allowlist:
+            payload["allowlist_filtered"] = True
+        return tool_ok(payload)
     except DataDirUnavailable as exc:
         return _storage_error(exc)
-    except (LoginError, MinaApiError, LookupError) as exc:
+    except (LoginError, MinaApiError, LookupError, PermissionDenied) as exc:
         return tool_error(str(exc))
     except Exception as exc:
         return tool_error(f"xiaoai_devices failed: {exc}")
@@ -468,6 +543,7 @@ def _handle_play(args: dict, **kwargs) -> str:
         return tool_error(problem)
     title = args.get("title")
     try:
+        require_permission("xiaoai_play", _permissions_setting())
         account = _ensure_account()
         if not account:
             return tool_error(NOT_LOGGED_IN_ERROR)
@@ -488,7 +564,7 @@ def _handle_play(args: dict, **kwargs) -> str:
         return tool_ok(result)
     except DataDirUnavailable as exc:
         return _storage_error(exc)
-    except (LoginError, MinaApiError, LookupError) as exc:
+    except (LoginError, MinaApiError, LookupError, PermissionDenied) as exc:
         return tool_error(str(exc))
     except Exception as exc:
         return tool_error(f"xiaoai_play failed: {exc}")
@@ -502,6 +578,7 @@ def _handle_say(args: dict, **kwargs) -> str:
     if len(text) > MAX_TTS_TEXT_LENGTH:
         return tool_error(f"text too long: {len(text)} characters (max {MAX_TTS_TEXT_LENGTH})")
     try:
+        require_permission("xiaoai_say", _permissions_setting())
         account = _ensure_account()
         if not account:
             return tool_error(NOT_LOGGED_IN_ERROR)
@@ -518,7 +595,7 @@ def _handle_say(args: dict, **kwargs) -> str:
         return tool_ok(result)
     except DataDirUnavailable as exc:
         return _storage_error(exc)
-    except (LoginError, MinaApiError, LookupError) as exc:
+    except (LoginError, MinaApiError, LookupError, PermissionDenied) as exc:
         return tool_error(str(exc))
     except Exception as exc:
         return tool_error(f"xiaoai_say failed: {exc}")
@@ -526,6 +603,7 @@ def _handle_say(args: dict, **kwargs) -> str:
 
 def _handle_stop(args: dict, **kwargs) -> str:
     try:
+        require_permission("xiaoai_stop", _permissions_setting())
         account = _ensure_account()
         if not account:
             return tool_error(NOT_LOGGED_IN_ERROR)
@@ -541,7 +619,7 @@ def _handle_stop(args: dict, **kwargs) -> str:
         return tool_ok(result)
     except DataDirUnavailable as exc:
         return _storage_error(exc)
-    except (LoginError, MinaApiError, LookupError) as exc:
+    except (LoginError, MinaApiError, LookupError, PermissionDenied) as exc:
         return tool_error(str(exc))
     except Exception as exc:
         return tool_error(f"xiaoai_stop failed: {exc}")
@@ -549,6 +627,7 @@ def _handle_stop(args: dict, **kwargs) -> str:
 
 def _handle_status(args: dict, **kwargs) -> str:
     try:
+        require_permission("xiaoai_status", _permissions_setting())
         account = _ensure_account()
         if not account:
             return tool_error(NOT_LOGGED_IN_ERROR)
@@ -565,7 +644,7 @@ def _handle_status(args: dict, **kwargs) -> str:
         return tool_ok(result)
     except DataDirUnavailable as exc:
         return _storage_error(exc)
-    except (LoginError, MinaApiError, LookupError) as exc:
+    except (LoginError, MinaApiError, LookupError, PermissionDenied) as exc:
         return tool_error(str(exc))
     except Exception as exc:
         return tool_error(f"xiaoai_status failed: {exc}")
@@ -577,6 +656,15 @@ DID_PROPERTY = {
     "type": "string",
     "description": "Speaker device id (did). Optional: falls back to the "
                    "xiaoai_default_did setting, then the first online speaker.",
+}
+
+IDEMPOTENCY_KEY_PROPERTY = {
+    "type": "string",
+    "description": "Optional caller-supplied key (max 128 chars). Retrying the "
+                   "same call with the same key and identical arguments returns "
+                   "the original result without running the action again "
+                   "(10-minute window); reusing a key for a different call is "
+                   "refused.",
 }
 
 XIAOAI_LOGIN_SCHEMA: Dict[str, Any] = {
@@ -595,6 +683,7 @@ XIAOAI_LOGIN_SCHEMA: Dict[str, Any] = {
                 "description": "SMS verification code from Xiaomi (only needed "
                                "when the login triggered a security check).",
             },
+            "idempotency_key": IDEMPOTENCY_KEY_PROPERTY,
         },
         "required": [],
     },
@@ -623,6 +712,7 @@ XIAOAI_PLAY_SCHEMA: Dict[str, Any] = {
             "did": DID_PROPERTY,
             "title": {"type": "string",
                       "description": "Optional display title for the track."},
+            "idempotency_key": IDEMPOTENCY_KEY_PROPERTY,
         },
         "required": ["url"],
     },
@@ -639,6 +729,7 @@ XIAOAI_SAY_SCHEMA: Dict[str, Any] = {
             "text": {"type": "string",
                      "description": "Text to speak (max 1000 characters)."},
             "did": DID_PROPERTY,
+            "idempotency_key": IDEMPOTENCY_KEY_PROPERTY,
         },
         "required": ["text"],
     },
@@ -651,7 +742,7 @@ XIAOAI_STOP_SCHEMA: Dict[str, Any] = {
         "method — pause behaviour is model-dependent and has no dedicated tool."),
     "parameters": {
         "type": "object",
-        "properties": {"did": DID_PROPERTY},
+        "properties": {"did": DID_PROPERTY, "idempotency_key": IDEMPOTENCY_KEY_PROPERTY},
         "required": [],
     },
 }
@@ -691,14 +782,231 @@ def check_xiaoai_ready() -> bool:
         return False
 
 
+# -- sensitive-operation approval (pre_tool_call) ------------------------------------
+
+SENSITIVE_TOOLS = ("xiaoai_login", "xiaoai_play", "xiaoai_say", "xiaoai_stop")
+
+_ACTION_BY_TOOL = {
+    "xiaoai_login": "auth",
+    "xiaoai_devices": "read",
+    "xiaoai_play": "control",
+    "xiaoai_say": "control",
+    "xiaoai_stop": "control",
+    "xiaoai_status": "read",
+}
+
+
+def _audit_record(event: Dict[str, Any]) -> None:
+    try:
+        if _audit_enabled():
+            _audit().record(event)
+    except Exception:
+        pass
+
+
+def _args_fingerprint(args: Any) -> str:
+    cleaned = dict(args) if isinstance(args, dict) else {}
+    cleaned.pop("idempotency_key", None)
+    return _request_fingerprint(cleaned)
+
+
+def _did_label(args: Any) -> str:
+    if isinstance(args, dict) and args.get("did") and str(args.get("did")).strip():
+        return str(args.get("did")).strip()
+    configured = _default_did()
+    return configured or "(auto)"
+
+
+def _approval_rule_key_and_message(tool_name: str, args: Any) -> tuple[str, str]:
+    """Resolve a sensitive call into (rule_key, approval prompt).
+
+    rule_key scopes a remembered approval to the exact action content: login
+    per account, play per speaker+URL, say per speaker+text, stop per speaker.
+    """
+    args = args if isinstance(args, dict) else {}
+    if tool_name == "xiaoai_login":
+        account = _secret("XIAOMI_ACCOUNT") or ""
+        return (f"xiaoai_login:{sha256_hex({'account': account.strip().lower()})}",
+                "Sign in to the configured Xiaomi account (xiaoai_login) — uses the "
+                "stored credentials and may trigger an SMS verification code")
+    did_label = _did_label(args)
+    if not did_label.startswith("("):
+        require_allowed_did(did_label, _allowed_dids_setting())
+    if tool_name == "xiaoai_play":
+        url = str(args.get("url") or "").strip()
+        problem = _validate_play_url(url)
+        if problem:
+            raise ValueError(problem)
+        preview = url if len(url) <= 120 else url[:117] + "…"
+        return (f"xiaoai_play:{did_label}:{sha256_hex(url)}",
+                f"Play audio on XiaoAi speaker {did_label}: {preview}")
+    if tool_name == "xiaoai_say":
+        text = args.get("text")
+        if text is None or not str(text).strip():
+            raise ValueError("text is required")
+        text = str(text)
+        if len(text) > MAX_TTS_TEXT_LENGTH:
+            raise ValueError(
+                f"text too long: {len(text)} characters (max {MAX_TTS_TEXT_LENGTH})")
+        preview = text if len(text) <= 120 else text[:117] + "…"
+        return (f"xiaoai_say:{did_label}:{sha256_hex(text)}",
+                f"Speak on XiaoAi speaker {did_label}: “{preview}”")
+    if tool_name == "xiaoai_stop":
+        return (f"xiaoai_stop:{did_label}",
+                f"Stop playback on XiaoAi speaker {did_label}")
+    raise ValueError(f"no approval rule for tool {tool_name}")
+
+
+def _on_pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Optional[Dict[str, str]]:
+    """Sensitive-operation approval gate for speaker actions (catalog safety).
+
+    ``xiaoai_play``, ``xiaoai_say``, ``xiaoai_stop`` and ``xiaoai_login`` are
+    escalated to Hermes' approval gate with an action-scoped ``rule_key``
+    (account hash / speaker did + content hash) so a remembered approval only
+    covers that exact action. Read-only tools (``xiaoai_devices``,
+    ``xiaoai_status``) pass through. Calls refused by the configured
+    permission scopes / did allowlist, malformed args, or a conflicting
+    idempotency key are blocked with the handler's error envelope, so nobody
+    is asked to approve a call that cannot run. An idempotent replay of an
+    already-completed call passes through (the handler replays the cached
+    result without touching the speaker).
+    """
+    if tool_name not in SENSITIVE_TOOLS:
+        return None
+    try:
+        require_permission(tool_name, _permissions_setting())
+        rule_key, message = _approval_rule_key_and_message(tool_name, args)
+        if isinstance(args, dict) and args.get("idempotency_key") is not None:
+            key = _normalize_idempotency_key(args.get("idempotency_key"))
+            if key and _idem().lookup(key, _args_fingerprint(args)) is not None:
+                _audit_record({"event": "approval", "tool": tool_name,
+                               "action": "replay", "outcome": "skipped_cached"})
+                return None
+    except Exception as exc:  # fail closed: never raise out of a hook
+        _audit_record({"event": "approval", "tool": tool_name, "action": "block",
+                       "outcome": "blocked", "reason": str(exc)[:200]})
+        return {"action": "block", "message": tool_error(str(exc))}
+    _audit_record({"event": "approval", "tool": tool_name, "action": "request",
+                   "target": "account" if tool_name == "xiaoai_login" else _did_label(args),
+                   "outcome": "pending", "rule_key": rule_key})
+    return {"action": "approve", "message": message, "rule_key": rule_key}
+
+
+def _with_idempotency(tool_name: str, handler):
+    """Idempotent replay for mutating tools carrying ``idempotency_key``."""
+    if tool_name not in SENSITIVE_TOOLS:
+        return handler
+
+    def wrapped(args=None, **kwargs):
+        args = args if isinstance(args, dict) else {}
+        raw_key = args.get("idempotency_key")
+        if raw_key is None or (isinstance(raw_key, str) and not raw_key.strip()):
+            return handler(args, **kwargs)
+        try:
+            key = _normalize_idempotency_key(raw_key)
+        except IdempotencyError as exc:
+            return tool_error(str(exc))
+        fp = _args_fingerprint(args)
+        try:
+            cached = _idem().lookup(key, fp)
+        except IdempotencyConflict as exc:
+            return tool_error(str(exc))
+        if cached is not None:
+            return tool_ok({**cached, "idempotent_replay": True})
+        result = handler(args, **kwargs)
+        try:
+            payload = json.loads(result) if isinstance(result, str) else {}
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict) and "error" not in payload:
+            try:
+                _idem().remember(key, fp, payload)
+            except Exception:
+                pass
+        return result
+
+    wrapped.__name__ = getattr(handler, "__name__", "handler")
+    return wrapped
+
+
+def _audit_event(tool_name: str, args: Any, payload: Dict[str, Any],
+                 duration_ms: float) -> Dict[str, Any]:
+    event: Dict[str, Any] = {"event": "tool_call", "tool": tool_name,
+                             "action": _ACTION_BY_TOOL.get(tool_name, "unknown")}
+    if isinstance(args, dict):
+        if args.get("did") is not None:
+            event["did_ref"] = str(args.get("did"))[:64]
+        if args.get("idempotency_key") is not None:
+            event["idempotency_key_sha256"] = _fingerprint(args.get("idempotency_key"))
+        if tool_name == "xiaoai_say":
+            text = str(args.get("text") or "")
+            event["text_sha256"] = sha256_hex(text)
+            event["text_len"] = len(text)
+        if tool_name == "xiaoai_play":
+            url = str(args.get("url") or "")
+            event["url_sha256"] = sha256_hex(url)
+            event["url_len"] = len(url)
+        if tool_name == "xiaoai_login":
+            event["has_sms_code"] = bool(str(args.get("sms_code") or "").strip())
+    if isinstance(payload, dict):
+        if payload.get("did"):
+            event["target"] = str(payload.get("did"))
+        if "error" in payload:
+            event["outcome"] = "error"
+            event["error"] = str(payload.get("error"))[:200]
+        else:
+            event["outcome"] = "ok"
+        if payload.get("status"):
+            event["status"] = str(payload.get("status"))
+        if payload.get("idempotent_replay"):
+            event["idempotent_replay"] = True
+    event["duration_ms"] = round(float(duration_ms), 1)
+    return event
+
+
+def _with_audit(tool_name: str, handler):
+    """Wrap a tool handler with a best-effort execution-audit record."""
+    def wrapped(args=None, **kwargs):
+        start = time.monotonic()
+        try:
+            result = handler(args or {}, **kwargs)
+        except Exception as exc:
+            _audit_record({"event": "tool_call", "tool": tool_name,
+                           "action": _ACTION_BY_TOOL.get(tool_name, "unknown"),
+                           "outcome": "exception",
+                           "error": f"{exc.__class__.__name__}: {exc}"[:200],
+                           "duration_ms": round((time.monotonic() - start) * 1000.0, 1)})
+            raise
+        if _audit_enabled():
+            try:
+                payload = json.loads(result) if isinstance(result, str) else {}
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            _audit().record(_audit_event(tool_name, args, payload,
+                                         (time.monotonic() - start) * 1000.0))
+        return result
+
+    wrapped.__name__ = getattr(handler, "__name__", "handler")
+    return wrapped
+
+
 def register_tools(ctx) -> None:
     """Register the six XiaoAi tools in the ``xiaoai`` toolset via the plugin API."""
     try:
         set_settings_provider(lambda key: ctx.get_config(key, default=""))
     except Exception:
         pass
+    try:
+        set_http_timeout(_timeout_seconds())
+    except Exception:
+        pass
     for schema, handler in TOOLS:
         gate = None if schema["name"] == "xiaoai_login" else check_xiaoai_ready
+        tool_name = schema["name"]
+        wrapped = _with_audit(tool_name, _with_idempotency(tool_name, handler))
         ctx.register_tool(
-            name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler,
+            name=tool_name, toolset=TOOLSET, schema=schema, handler=wrapped,
             check_fn=gate, emoji="🔊")
+    ctx.register_hook("pre_tool_call", _on_pre_tool_call)

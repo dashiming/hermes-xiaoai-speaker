@@ -1,7 +1,7 @@
 name: xiaoai-speaker
 label: XiaoAi Speaker
 kind: standalone
-version: 0.1.1
+version: 0.2.0
 author: dashiming
 license: Apache-2.0
 description: >
@@ -18,7 +18,8 @@ provides_tools:
   - xiaoai_say
   - xiaoai_stop
   - xiaoai_status
-provides_hooks: []
+provides_hooks:
+  - pre_tool_call
 requires_env: []
 config_schema:
   xiaomi_account:
@@ -38,4 +39,28 @@ config_schema:
     default: ""
     label: "Default speaker did"
     description: "Optional default speaker device id; when unset the first online speaker is used"
+    required: false
+  xiaoai_permissions:
+    type: str
+    default: "read,auth,control"
+    label: "Permission scopes"
+    description: "Comma-separated capability scopes granted to this plugin: read (devices/status), auth (login), control (play/say/stop). Set to read for an observe-only setup; empty/unset means all three."
+    required: false
+  xiaoai_allowed_dids:
+    type: str
+    default: ""
+    label: "Allowed speaker dids"
+    description: "Optional comma-separated allowlist of speaker dids (fine-grained authorization). Empty = all speakers on the account are permitted."
+    required: false
+  xiaoai_timeout_seconds:
+    type: float
+    default: 30.0
+    label: "HTTP timeout (seconds)"
+    description: "Timeout for each Xiaomi HTTP request, clamped to 5-120 seconds (default 30)."
+    required: false
+  xiaoai_audit_log:
+    type: bool
+    default: true
+    label: "Execution audit log"
+    description: "Append a JSONL audit record (tool, target, outcome, duration, hashed text/URL — never tokens or spoken text) to audit.jsonl in the plugin data dir."
     required: false

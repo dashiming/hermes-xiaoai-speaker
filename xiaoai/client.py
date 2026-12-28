@@ -63,6 +63,26 @@ OTP_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/60
 
 CONNECT_TIMEOUT = 15
 READ_TIMEOUT = 30
+_DEFAULT_TIMEOUT = READ_TIMEOUT
+_MIN_TIMEOUT = 5
+_MAX_TIMEOUT = 120
+
+
+def set_http_timeout(seconds) -> None:
+    """Set the default per-request timeout (seconds, clamped 5–120)."""
+    global _DEFAULT_TIMEOUT
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError):
+        return
+    if value <= 0:
+        return
+    _DEFAULT_TIMEOUT = int(max(_MIN_TIMEOUT, min(_MAX_TIMEOUT, value)))
+
+
+def get_http_timeout() -> int:
+    """Current default HTTP timeout in seconds."""
+    return int(_DEFAULT_TIMEOUT)
 
 
 class LoginError(Exception):
@@ -247,7 +267,7 @@ class _XiaomiRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def http_get_post(url: str, data: bytes | None = None, headers: dict | None = None,
-                  cookie: dict | None = None, timeout: int = READ_TIMEOUT):
+                  cookie: dict | None = None, timeout: int | None = None):
     """The single HTTP transport seam. Returns ``(status, headers, body, set_cookie_list)``.
 
     ``set_cookie_list`` is a LIST of raw Set-Cookie header strings (a dict would
@@ -259,6 +279,8 @@ def http_get_post(url: str, data: bytes | None = None, headers: dict | None = No
     so session cookies never leave Xiaomi hosts.
     """
     ensure_xiaomi_url(url)
+    if timeout is None:
+        timeout = _DEFAULT_TIMEOUT
     hdrs = dict(headers or {})
     if cookie:
         hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookie.items())
