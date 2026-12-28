@@ -1,0 +1,34 @@
+# Configuration for GitHub's auto-generated release notes.
+# Used by `.github/workflows/release.yml` (`gh release create --generate-notes`).
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+    authors:
+      - dependabot[bot]
+      - github-actions[bot]
+  categories:
+    - title: "⚠️ Breaking changes"
+      labels:
+        - breaking
+    - title: "✨ Features"
+      labels:
+        - enhancement
+    - title: "🐛 Bug fixes"
+      labels:
+        - bug
+    - title: "🔒 Security"
+      labels:
+        - security
+    - title: "📚 Documentation"
+      labels:
+        - documentation
+    - title: "🧰 Maintenance"
+      labels:
+        - chore
+        - ci
+        - dependencies
+        - refactor
+    - title: "Other changes"
+      labels:
+        - "*"

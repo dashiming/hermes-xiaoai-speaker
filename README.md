@@ -102,3 +102,8 @@ The `did` parameter on `xiaoai_devices`–`xiaoai_status` is optional and resolv
 - 仅访问小米官方域名：`account.xiaomi.com` 与 `api2.mina.mi.com`。无遥测、无后台进程、无内置音源（仅播放用户提供的 URL）。
 - 登录可能触发短信验证码（5 分钟有效），重复发送受小米频率限制。
 - TTS 播报不会出现在 `xiaoai_status` 状态回读中；暂停行为因机型而异，请使用停止。
+
+## Project files
+
+- [CHANGELOG.md](CHANGELOG.md) — release history.
+- [SECURITY.md](SECURITY.md) — how to report a vulnerability privately.

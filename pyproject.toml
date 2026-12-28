@@ -1,6 +1,6 @@
 [project]
 name = "hermes-xiaoai-speaker"
-version = "0.1.0"
+version = "0.1.1"
 description = "Control Xiaomi XiaoAi (小爱) smart speakers from Hermes Agent — community plugin"
 readme = "README.md"
 license = { text = "Apache-2.0" }
