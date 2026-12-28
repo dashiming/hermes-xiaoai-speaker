@@ -18,7 +18,7 @@ import pytest
 
 import xiaoai.client as client_mod
 import xiaoai.mina as mina_mod
-from xiaoai.client import LoginError, MinaApiError, MinaAuthError
+from xiaoai.client import LoginError, MinaApiError, MinaAuthError, error_category
 from xiaoai_speaker_plugin import tools
 
 ACCOUNT = {
@@ -520,3 +520,48 @@ def test_non_json_rejection_recovers_after_one_refresh(store, client_offline,
     assert "error" not in result and result["status"] == "playing"
     assert client_offline["n"] == 1
     assert [kind for kind, _ in transport.calls] == ["device_list", "device_list", "ubus"]
+
+
+def test_recovery_categories_on_miio_errors(monkeypatch):
+    """Recovery semantics are kept as a category: auth_confirmed /
+    auth_suspected / api_business — one place for the refresh policy."""
+    def run(status, body):
+        def fake_http(url, data=None, headers=None, cookie=None, timeout=None):
+            return (status, {}, body, [])
+        monkeypatch.setattr(mina_mod, "http_get_post", fake_http)
+        client = mina_mod.MinaClient(ACCOUNT, {"deviceId": "did-1"})
+        with pytest.raises(MinaApiError) as excinfo:
+            client.device_list()
+        return excinfo.value
+
+    confirmed = run(401, b"<html>Unauthorized</html>")
+    assert isinstance(confirmed, MinaAuthError)
+    assert error_category(confirmed) == "auth_confirmed"
+    assert confirmed.category == "auth_confirmed"
+
+    suspected = run(200, b"<html>login page</html>")
+    assert isinstance(suspected, MinaAuthError)
+    assert error_category(suspected) == "auth_suspected"
+    assert suspected.category == "auth_suspected"
+
+    business = run(200, json.dumps({"code": 12345, "message": "bad param"}).encode())
+    assert not isinstance(business, MinaAuthError)
+    assert error_category(business) == "api_business"
+    assert business.category == "api_business"
+
+
+def test_transport_failure_category(monkeypatch):
+    """A network error from the transport is categorised transport_failure
+    (distinct from an auth or API-business failure)."""
+    import urllib.error
+
+    class _BoomOpener:
+        def open(self, *args, **kwargs):
+            raise urllib.error.URLError("timed out")
+
+    monkeypatch.setattr(client_mod.urllib.request, "build_opener",
+                        lambda *a, **k: _BoomOpener())
+    with pytest.raises(LoginError) as excinfo:
+        client_mod.http_get_post("https://api2.mina.mi.com/admin/v2/device_list")
+    assert error_category(excinfo.value) == "transport_failure"
+    assert getattr(excinfo.value, "category", None) == "transport_failure"

@@ -93,12 +93,18 @@ class MinaApiError(Exception):
     the message text. Handlers that fail on a nested ubus result raise it
     without a code. A plain MinaApiError is an API/business failure: it is
     reported as-is and NEVER triggers a session refresh.
+
+    ``category`` records the recovery semantics (see :func:`error_category`):
+    ``api_business`` for this class; :class:`MinaAuthError` sets
+    ``auth_confirmed`` / ``auth_suspected``; transport failures carry
+    ``transport_failure``; other login failures ``login_failure``.
     """
 
     def __init__(self, message: str, *, code: Any = None, path: str = ""):
         super().__init__(message)
         self.code = code
         self.path = path
+        self.category = "api_business"
 
 
 class MinaAuthError(MinaApiError):
@@ -115,6 +121,28 @@ class MinaAuthError(MinaApiError):
                  suspected: bool = False):
         super().__init__(message, code=code, path=path)
         self.suspected = suspected
+        self.category = "auth_suspected" if suspected else "auth_confirmed"
+
+
+def error_category(exc: BaseException) -> str:
+    """Recovery category of an exception from the xiaoai package.
+
+    One of: ``auth_confirmed`` / ``auth_suspected`` (MinaAuthError),
+    ``api_business`` (MinaApiError), ``transport_failure`` (network error
+    while contacting Xiaomi), ``login_failure`` (other account-flow errors),
+    or ``unknown``. Kept as data on the exception rather than four classes so
+    the recovery policy stays in one place.
+    """
+    category = getattr(exc, "category", None)
+    if category:
+        return str(category)
+    if isinstance(exc, MinaAuthError):
+        return "auth_suspected" if exc.suspected else "auth_confirmed"
+    if isinstance(exc, MinaApiError):
+        return "api_business"
+    if isinstance(exc, LoginError):
+        return "login_failure"
+    return "unknown"
 
 
 def is_xiaomi_url(url: str) -> bool:
@@ -247,7 +275,9 @@ def http_get_post(url: str, data: bytes | None = None, headers: dict | None = No
     except LoginError:
         raise
     except (urllib.error.URLError, OSError) as exc:
-        raise LoginError(f"network error contacting Xiaomi: {exc}") from exc
+        err = LoginError(f"network error contacting Xiaomi: {exc}")
+        err.category = "transport_failure"
+        raise err from exc
 
 
 def _absorb_set_cookies(set_cookie_list, cookie: dict) -> None:
