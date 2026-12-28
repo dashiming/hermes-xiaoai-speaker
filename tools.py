@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, Optional
 from .xiaoai.client import (
     LoginError,
     MinaApiError,
+    MinaAuthError,
     OtpRequired,
     RateLimited,
     finish_otp,
@@ -205,13 +206,22 @@ def _ensure_account() -> Optional[dict]:
 def _run_with_refresh(operation: Callable[[dict], Any]) -> Any:
     """Run ``operation(account)``; on a rejected session refresh once and retry.
 
-    An expired session surfaces as a ``LoginError`` (client-side) or as a
-    ``MinaApiError`` (MiNA returning a non-zero code / an empty body — what an
-    expired ``serviceToken`` looks like). Both retry once after a silent token
-    refresh; when the refresh fails the flag is set so no further handler tries
-    it, and the next ``xiaoai_login`` call runs the full recovery chain
-    (refresh once → password login). A ``LookupError`` (unknown did) is not a
-    session problem and is re-raised untouched.
+    Only a CONFIRMED or SUSPECTED session rejection retries after one silent
+    token refresh:
+
+    - ``MinaAuthError`` — MiNA rejected the session (HTTP 401/403, the
+      rejected-session envelope code, or a non-JSON body marked
+      ``suspected=True``); includes a rejected ``device_list`` discovery.
+    - ``LoginError`` — client-side account/token failure.
+
+    A plain ``MinaApiError`` (business/API error code, malformed payload) is
+    reported as-is and NEVER spends the silent refresh, and a ``LookupError``
+    (unknown did in a VALID list, or a valid list with no online speaker) is
+    not a session problem either. Discovery is part of the retried operation,
+    so a selected/default speaker whose lookup was rejected recovers too. When
+    the refresh fails the flag is set so no further handler tries it, and the
+    next ``xiaoai_login`` call runs the full recovery chain (refresh once →
+    password login).
     """
     account = _ensure_account()
     if not account:
@@ -220,7 +230,7 @@ def _run_with_refresh(operation: Callable[[dict], Any]) -> Any:
         return operation(account)
     except LookupError:
         raise
-    except (MinaApiError, LoginError):
+    except (MinaAuthError, LoginError):
         if _session["retried"] or _session.get("refresh_exhausted"):
             raise
         _session["retried"] = True
@@ -324,7 +334,22 @@ def set_settings_provider(provider: Optional[Callable[[str], Any]]) -> None:
     _settings_provider = provider
 
 
+class NoSpeakersError(LookupError):
+    """A VALID device list exists but has no online XiaoAi speaker.
+
+    Not a session problem: the refresh retry must not be spent on it.
+    """
+
+
 def _device_list(account: dict) -> list[dict]:
+    """The account's normalized speaker list (memory cache, ~5 minutes).
+
+    Only a SUCCESSFUL ``device_list`` call writes the cache — including a
+    genuine empty list, which is a valid server answer. A discovery FAILURE
+    (``MinaAuthError`` / ``MinaApiError``) raises and leaves the cache
+    untouched, so the next attempt re-requests the real device list instead
+    of reading a failure off the cache.
+    """
     now = time.time()
     if (_device_cache["devices"] is not None
             and now - _device_cache["fetched_at"] < DEVICE_CACHE_TTL_SECONDS):
@@ -345,7 +370,8 @@ def resolve_did(account: dict, did: Optional[str]) -> str:
     devices = _device_list(account)
     online = [d for d in devices if d.get("online")]
     if not online:
-        raise MinaApiError("no online XiaoAi speakers found — check xiaoai_devices")
+        raise NoSpeakersError(
+            "no online XiaoAi speakers found — check xiaoai_devices")
     return str(online[0]["did"])
 
 

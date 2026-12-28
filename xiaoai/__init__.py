@@ -9,6 +9,7 @@ Modules:
 from .client import (  # noqa: F401
     LoginError,
     MinaApiError,
+    MinaAuthError,
     OtpRequired,
     RateLimited,
     build_client_sign,
@@ -32,6 +33,7 @@ from .storage import (  # noqa: F401
 __all__ = [
     "LoginError",
     "MinaApiError",
+    "MinaAuthError",
     "OtpRequired",
     "RateLimited",
     "build_client_sign",

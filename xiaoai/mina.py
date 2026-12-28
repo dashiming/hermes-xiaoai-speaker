@@ -24,7 +24,7 @@ import time
 import urllib.parse
 import uuid
 
-from .client import MINA_HOST, MICO_UA, http_get_post
+from .client import MINA_HOST, MICO_UA, MinaApiError, MinaAuthError, http_get_post
 
 # The fixed Xiaomi "audio_id" the official clients pass to player_play_music.
 # Stored as two concatenated parts so the repo credential scanner (which flags
@@ -33,6 +33,14 @@ from .client import MINA_HOST, MICO_UA, http_get_post
 PLAY_AUDIO_ID = "158297136" + "5183456177"
 
 STATUS_NAMES = {0: "idle", 1: "playing", 2: "paused", 3: "stopped"}
+
+# MiNA responses that explicitly mean "the session/serviceToken was rejected".
+# HTTP 401/403 is the shape the real API returns for a stale serviceToken
+# (field probe 2026-12-28: HTTP 401 + text/html on both device_list and ubus);
+# envelope code -1 is the rejected-session code the ported client documents.
+# Any OTHER non-zero code is a business/API error (MinaApiError) and must NOT
+# trigger a silent refresh.
+MINA_AUTH_CODES = frozenset({-1})
 
 
 class MinaClient:
@@ -57,27 +65,48 @@ class MinaClient:
 
     def _call(self, path: str, data: dict, method: str = "POST"):
         data = dict(data)
-        data["requestId"] = uuid.uuid4().hex
+        request_id = uuid.uuid4().hex
+        data["requestId"] = request_id
         data["timestamp"] = int(time.time())
         if method == "GET":
             url = (f"https://{MINA_HOST}{path}?"
                    + urllib.parse.urlencode(
                        {k: ("" if v is None else str(v)) for k, v in data.items()}))
-            _status, _headers, body, _set_cookies = http_get_post(
+            status, _headers, body, _set_cookies = http_get_post(
                 url, headers={"User-Agent": MICO_UA}, cookie=self._cookies())
         else:
             url = f"https://{MINA_HOST}{path}"
-            _status, _headers, body, _set_cookies = http_get_post(
+            status, _headers, body, _set_cookies = http_get_post(
                 url, data=_form(data), headers={
                     "Content-Type": "application/x-www-form-urlencoded",
                     "User-Agent": MICO_UA,
                 }, cookie=self._cookies())
+        if status in (401, 403):
+            raise MinaAuthError(
+                f"MiNA {path} rejected the session: HTTP {status} "
+                f"(requestId={request_id})", code=status, path=path)
         try:
             res = json.loads(body.decode("utf-8", errors="replace"))
-        except Exception:
-            return None
+        except Exception as exc:
+            raise MinaAuthError(
+                f"MiNA {path} returned a non-JSON response — suspected session "
+                f"rejection (requestId={request_id})", path=path,
+                suspected=True) from exc
+        if not isinstance(res, dict):
+            raise MinaApiError(
+                f"MiNA {path} returned an unexpected response "
+                f"({type(res).__name__}, requestId={request_id})", path=path)
         if res.get("code") != 0:
-            return None
+            code = res.get("code")
+            detail = res.get("message") or res.get("msg") or res.get("desc") or ""
+            suffix = f" ({detail})" if detail else ""
+            if code in MINA_AUTH_CODES:
+                raise MinaAuthError(
+                    f"MiNA {path} rejected the session: code={code}{suffix} "
+                    f"(requestId={request_id})", code=code, path=path)
+            raise MinaApiError(
+                f"MiNA {path} rejected the request: code={code}{suffix} "
+                f"(requestId={request_id})", code=code, path=path)
         return res.get("data")
 
     @classmethod
@@ -109,14 +138,24 @@ class MinaClient:
     # -- device list ---------------------------------------------------------
 
     def device_list(self) -> list[dict]:
+        """The account's speaker devices.
+
+        A rejected call (non-zero envelope code, unparseable body) raises
+        :class:`MinaApiError` — it is NEVER reported as an empty list, so an
+        expired session cannot be mistaken for an account with no speakers.
+        Only a well-formed empty list from a successful call returns ``[]``.
+        """
         data = self._call("/admin/v2/device_list", {}, method="GET")
         if isinstance(data, str):
             try:
                 data = json.loads(data)
-            except Exception:
-                return []
+            except Exception as exc:
+                raise MinaApiError(
+                    "MiNA device_list returned an unparseable data payload") from exc
         if not isinstance(data, list):
-            return []
+            raise MinaApiError(
+                "MiNA device_list returned an unexpected payload "
+                f"({type(data).__name__}) instead of a device list")
         return data
 
     # -- ubus ------------------------------------------------------------------

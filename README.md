@@ -73,6 +73,8 @@ Returns `{status, loop_type, volume}` where `status` is `idle` / `playing` / `pa
 
 The `did` parameter on `xiaoai_devices`–`xiaoai_status` is optional and resolved as: explicit `did` → `xiaoai_default_did` setting → the first online speaker from `device_list` (cached in memory for ~5 minutes).
 
+**Session recovery:** every MiNA failure carries the API `code`, request path and a `requestId`. Session rejections are classified explicitly: HTTP 401/403 or the rejected-session envelope code (`-1`) raise `MinaAuthError` (confirmed), and a non-JSON body raises `MinaAuthError(suspected=True)` (a suspected session rejection — one controlled recovery, marked as suspected); any OTHER non-zero envelope code, valid JSON that is not an object, or a malformed payload is a plain `MinaApiError` and is reported as-is **without** refreshing. Only `MinaAuthError` (or a client-side `LoginError`) triggers ONE silent token refresh, after which the operation — including device discovery — is retried with the refreshed token. A rejected `device_list` call is reported as an error and is never returned as an empty speaker list; failed discovery results never enter the cache (only successful `device_list` answers do, including a genuine empty list; 5-minute TTL). A genuinely empty speaker list is returned as `{"devices": []}` by `xiaoai_devices`, and auto-selection reports "no online XiaoAi speakers found" without spending a refresh. If the silent refresh fails too, the session is marked dead and `xiaoai_login` runs the recovery chain (refresh once → password login).
+
 ## Limitations
 
 - `device_list` returns **speaker-type devices only**; other Xiaomi device types are not listed.

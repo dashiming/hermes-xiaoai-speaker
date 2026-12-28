@@ -86,7 +86,35 @@ class RateLimited(LoginError):
 
 
 class MinaApiError(Exception):
-    """A MiNA ubus / device_list call failed."""
+    """A MiNA (api2.mina.mi.com) call failed.
+
+    Carries the API ``code`` and request ``path`` when the failure came from a
+    MiNA envelope (``code != 0``), so callers can diagnose it without parsing
+    the message text. Handlers that fail on a nested ubus result raise it
+    without a code. A plain MinaApiError is an API/business failure: it is
+    reported as-is and NEVER triggers a session refresh.
+    """
+
+    def __init__(self, message: str, *, code: Any = None, path: str = ""):
+        super().__init__(message)
+        self.code = code
+        self.path = path
+
+
+class MinaAuthError(MinaApiError):
+    """MiNA rejected the session (authentication failure) — refresh once and retry.
+
+    ``suspected`` is False when the rejection is explicit (HTTP 401/403 from
+    MiNA, or a known auth-rejection envelope code) and True when the response
+    only suggests an expired session (a non-JSON / HTML response body). Both
+    allow the single controlled silent-refresh recovery; the flag keeps the
+    distinction visible in logs and tools.
+    """
+
+    def __init__(self, message: str, *, code: Any = None, path: str = "",
+                 suspected: bool = False):
+        super().__init__(message, code=code, path=path)
+        self.suspected = suspected
 
 
 def is_xiaomi_url(url: str) -> bool:

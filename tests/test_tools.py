@@ -193,11 +193,14 @@ def test_did_resolution_first_online_speaker(logged_in, store, mina_http):
 
 
 def test_did_resolution_no_online_speakers(logged_in, store, mina_http):
+    """A VALID device list with no online speaker is not a session problem:
+    it raises a LookupError-derived error (no silent refresh is spent on it)."""
     devices = [dict(DEVICES[0], online=False)]
     mina_http(devices=devices)
-    from xiaoai.client import MinaApiError
-    with pytest.raises(MinaApiError):
+    with pytest.raises(tools.NoSpeakersError) as excinfo:
         tools.resolve_did(logged_in, None)
+    assert isinstance(excinfo.value, LookupError)
+    assert "no online" in str(excinfo.value)
 
 
 def test_device_list_cached_five_minutes(logged_in, store, mina_http):
