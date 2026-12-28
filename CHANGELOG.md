@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - CI workflow (`.github/workflows/tests.yml`): pytest on Ubuntu with Python 3.10–3.13 (pure standard library — no runtime dependencies).
-- Release workflow (`.github/workflows/release.yml`): on a `v*` tag, checks that the tag matches `plugin.yaml`'s version, re-runs the test suite, and publishes a GitHub Release with auto-generated notes (categorised by `.github/release.yml`).
+- Release workflow (`.github/workflows/release.yml`): on a `v*` tag, checks that the tag matches `plugin.yaml`'s version, re-runs the test suite, and publishes a GitHub Release with notes generated from the commit history by `scripts/release_notes.py` (Conventional Commit categories).
 - `CHANGELOG.md`, `SECURITY.md`, and private vulnerability reporting enabled for the repository.
 - `CATALOG_ENTRY.draft.yaml` synced with the merged upstream `plugin-catalog/xiaoai-speaker.yaml`.
 
